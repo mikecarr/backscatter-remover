@@ -15,7 +15,10 @@ use crate::image::{Plane, Rgb};
 /// smaller photo is enlarged to it.)
 const SEARCH_EDGE: &str = "2000";
 /// What the AI model looks for ("animal" alone misses an octopus).
-const SUBJECT: &str = "person, animal, sea creature";
+const ANIMALS: &str = "animal, sea creature";
+const DIVER: &str = "person";
+/// What is never touched on a diver.
+const DIVER_PARTS: [&str; 2] = ["face, hand, diving mask", "text, logo"];
 /// Water with nothing behind it (plain "water" finds nothing in an underwater photo).
 const OPEN_WATER: &str = "blue water background";
 /// Protected when there is no animal, unless less than this part of the photo would be left to clean.
@@ -36,6 +39,8 @@ pub struct Done {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum KeptOff {
     Animals,
+    /// A diver's face, hands and lettering, and any animals; the rest of the diver was cleaned carefully.
+    PartsOfDiver,
     Plants,
     Nothing,
 }
@@ -45,6 +50,9 @@ impl Done {
     pub fn message(self) -> String {
         let how = match self.kept_off {
             KeptOff::Animals => "The animal was left alone.",
+            KeptOff::PartsOfDiver => {
+                "Only small specks were healed on the diver: the face, hands and lettering were left alone, and so were any animals."
+            }
             KeptOff::Plants => "No animal was found, so the coral and plants were left alone.",
             KeptOff::Nothing => "Nothing was protected: the whole photo was cleaned.",
         };
@@ -55,11 +63,14 @@ impl Done {
     }
 }
 
-/// What to keep off, and where that leaves to heal: the animals; without any, the coral and plants, unless they
-/// fill the photo.
-fn keep_off(animals: Option<Plane>, plants: Option<Plane>, w: usize, h: usize) -> (KeptOff, Plane) {
-    if let Some(rest) = animals {
-        return (KeptOff::Animals, rest);
+/// What to keep off, and where that leaves to heal: the animals and the diver (whose suit is cleaned on its own);
+/// without any, the coral and plants, unless they fill the photo.
+fn keep_off(animals: Option<Plane>, diver: Option<Plane>, plants: Option<Plane>, w: usize, h: usize) -> (KeptOff, Plane) {
+    match (animals, diver) {
+        (Some(a), Some(d)) => return (KeptOff::PartsOfDiver, a.zip_map(&d, f32::min)),
+        (None, Some(d)) => return (KeptOff::PartsOfDiver, d),
+        (Some(a), None) => return (KeptOff::Animals, a),
+        (None, None) => {}
     }
     let left = |p: &Plane| p.data.iter().sum::<f32>() / p.data.len().max(1) as f32;
     match plants.filter(|p| left(p) >= LEAST_LEFT) {
@@ -133,27 +144,36 @@ pub fn remove_backscatter_with(
 
     let mut look_for = Vec::new();
     if options.protect {
-        look_for.extend([SUBJECT, PLANTS]);
+        look_for.extend([ANIMALS, DIVER, PLANTS]);
+        look_for.extend(DIVER_PARTS);
     }
     if options.open_water {
         look_for.push(OPEN_WATER);
     }
     if !look_for.is_empty() {
-        say("Finding the animal, the plants and the open water (about 25 seconds)…");
+        say("Finding animals, divers, plants and the open water (about 40 seconds)…");
     }
     let found = outlines(cli, &render, &look_for)?;
     let seg = |what: &str| look_for.iter().zip(&found).find(|(k, _)| **k == what).and_then(|(_, seg)| seg.as_ref());
     let (w, h) = (img.width, img.height);
     let beside = |what: &str| seg(what).map(|s| Ok::<_, String>(Outline::from_json(s)?.outside(w, h))).transpose();
-    let (kept_off, mut reef) = keep_off(beside(SUBJECT)?, beside(PLANTS)?, w, h);
+    let (kept_off, mut reef) = keep_off(beside(ANIMALS)?, beside(DIVER)?, beside(PLANTS)?, w, h);
     let water = seg(OPEN_WATER);
     let mut heals = Vec::new();
+    if let Some(diver) = seg(DIVER) {
+        // (first, so that the limit on heals never costs the diver theirs)
+        let mut suit = Outline::from_json(diver)?.inside(w, h);
+        for keep in [beside(ANIMALS)?, beside(DIVER_PARTS[0])?, beside(DIVER_PARTS[1])?].into_iter().flatten() {
+            suit = suit.zip_map(&keep, f32::min);
+        }
+        heals = heal::find_on_diver(&img, &suit, options.sensitivity);
+    }
     if let Some(seg) = water {
         // each heal stays on its own side of the line between water and reef
         let outline = Outline::from_json(seg)?;
         let open = outline.inside(w, h).zip_map(&reef, f32::min);
         reef = outline.outside(w, h).zip_map(&reef, f32::min);
-        heals = heal::find(&img, &open, options.sensitivity, true);
+        heals.extend(heal::find(&img, &open, options.sensitivity, true));
     }
     heals.extend(heal::find(&img, &reef, options.sensitivity, false));
     heals.truncate(heal::MAX_HEALS);
@@ -310,22 +330,25 @@ mod tests {
     #[test]
     fn keeps_off_animals_first_then_plants_unless_they_fill_the_photo() {
         // the part of the photo that is left to heal
-        let left = |part: f32| Some(Plane::from_fn(100, 10, |x, _| if (x as f32) < part * 100.0 { 1.0 } else { 0.0 }));
-        let what = |a, p| {
-            let (kept, rest) = keep_off(a, p, 100, 10);
+        let left = |part: f32| Some(Plane::from_fn(100, 10, |x, _| if (x as f32 + 0.5) < part * 100.0 { 1.0 } else { 0.0 }));
+        let what = |a, d, p| {
+            let (kept, rest) = keep_off(a, d, p, 100, 10);
             (kept, rest.data.iter().sum::<f32>() / 1000.0)
         };
-        assert_eq!(what(left(0.7), left(0.5)), (KeptOff::Animals, 0.7));
-        assert_eq!(what(left(0.1), None), (KeptOff::Animals, 0.1));
-        assert_eq!(what(None, left(0.5)), (KeptOff::Plants, 0.5));
-        assert_eq!(what(None, left(0.1)), (KeptOff::Nothing, 1.0));
-        assert_eq!(what(None, None), (KeptOff::Nothing, 1.0));
+        assert_eq!(what(left(0.7), None, left(0.5)), (KeptOff::Animals, 0.7));
+        assert_eq!(what(left(0.1), None, None), (KeptOff::Animals, 0.1));
+        assert_eq!(what(None, left(0.6), left(0.5)), (KeptOff::PartsOfDiver, 0.6));
+        assert_eq!(what(left(0.4), left(0.6), None), (KeptOff::PartsOfDiver, 0.4));
+        assert_eq!(what(None, None, left(0.5)), (KeptOff::Plants, 0.5));
+        assert_eq!(what(None, None, left(0.1)), (KeptOff::Nothing, 1.0));
+        assert_eq!(what(None, None, None), (KeptOff::Nothing, 1.0));
     }
 
     #[test]
     fn the_message_says_what_was_healed_and_kept_off() {
         let say = |healed, kept_off| Done { healed, kept_off }.message();
         assert!(say(12, KeptOff::Animals).contains("12 specks") && say(12, KeptOff::Animals).contains("animal"));
+        assert!(say(12, KeptOff::PartsOfDiver).contains("face, hands"));
         assert!(say(12, KeptOff::Plants).contains("coral and plants"));
         assert!(say(12, KeptOff::Nothing).contains("whole photo"));
         assert!(say(0, KeptOff::Nothing).contains("No backscatter"));

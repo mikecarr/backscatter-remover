@@ -3,12 +3,16 @@
 An unofficial add-on for [LightCraft](https://github.com/storytold/lightcraft). It removes backscatter, the bright
 specks a strobe lights up on particles in the water, from the photo you have open.
 
-It finds the animal or diver and keeps off it. Without one, it keeps off the coral and plants, or cleans the whole photo
+It finds the animals and keeps off them. On a diver it heals only small lone specks, and keeps off the face, hands and
+lettering. Without either, it keeps off the coral and plants, or cleans the whole photo
 gently when it finds neither. Everywhere else it puts an ordinary heal spot on each speck. Where there is
 open water behind the scene, it also heals faint specks and large blurred blobs, and smooths the haze with a mask.
 
 You can edit it all in LightCraft: the spots in the Remove panel, the smoothing in the Masking panel ("Open water
 (backscatter)"). One Undo takes everything away. Your original file is never changed.
+
+For the strongest cleaning, divers included, there is also a filter for PhotoCraft: see
+[photocraft/README.md](photocraft/README.md).
 
 ## Use it from LightCraft (Mac)
 
@@ -63,7 +67,8 @@ make an Object or Describe mask.
 - Everything runs on your computer. The add-on makes no network requests except to LightCraft on the same machine.
 - Bright pebbles on sand or reef can be taken for specks. Large soft blobs in front of a reef and the
   tiniest specks may stay.
-- Specks in front of the animal stay: that area is protected.
+- Specks in front of an animal stay: that area is protected. On a diver, larger specks and those beside gear stay, and
+  a tiny shiny detail can be taken for a speck.
 - Hundreds of heals make LightCraft slower on that photo.
 
 ## Development

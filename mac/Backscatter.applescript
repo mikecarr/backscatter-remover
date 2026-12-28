@@ -12,7 +12,7 @@ on open thePhotos
 	set theTool to POSIX path of (path to resource "backscatter")
 	set progress total steps to -1
 	set progress description to "Removing backscatter…"
-	set progress additional description to "This takes about 30 seconds. Leave the photo open in LightCraft."
+	set progress additional description to "This takes about 45 seconds. Leave the photo open in LightCraft."
 	try
 		set theResult to do shell script (quoted form of theTool) & " --port " & thePort & " --photo " & (quoted form of theFile)
 	on error theProblem

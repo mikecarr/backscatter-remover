@@ -14,6 +14,10 @@ const MARGIN: f64 = 0.006;
 const SIZES: (f64, f64) = (0.001, 0.25);
 /// Specks wider than this (pixels) are blurred blobs, wider than they measure.
 const LARGE: usize = 30;
+/// Largest heal on a diver (radius, fraction of the long edge): dials and lamps are larger.
+const DIVER_SIZE: f64 = 0.007;
+/// How rough the surroundings of a dot on a diver may be, as a part of its brightness above them.
+const LONE: f32 = 0.4;
 /// Largest outline grid read.
 const MAX_SIDE: usize = 1024;
 
@@ -123,6 +127,30 @@ pub fn find(img: &Rgb, water: &Plane, sensitivity: f32, open_water: bool) -> Vec
         Some(Heal { x: x / fw, y: y / fh, size, source: (source.0 / fw, source.1 / fh) })
     });
     heals.collect()
+}
+
+/// Heals for the specks on a diver, where `suit` is above 0.5: only small dots with nothing else beside them, as
+/// buckles, gauges and lettering are bright and small too.
+pub fn find_on_diver(img: &Rgb, suit: &Plane, sensitivity: f32) -> Vec<Heal> {
+    let long = img.width.max(img.height) as f64;
+    let (w, h) = (img.width as f64, img.height as f64);
+    let (mut heals, beside_others): (Vec<_>, Vec<_>) =
+        find(img, suit, sensitivity, false).into_iter().partition(|s| stands_alone(img, s.x * w, s.y * h, s.size * long));
+    // the first and last letter of a word have a neighbour on one side only
+    let near = |a: &Heal, b: &Heal| ((a.x - b.x) * w).hypot((a.y - b.y) * h) <= 2.0 * a.size * long;
+    heals.retain(|s| s.size <= DIVER_SIZE && !beside_others.iter().any(|o| near(s, o)));
+    heals
+}
+
+/// Whether what is around the dot at (`x`, `y`) is plain, compared with how far the dot stands out from it.
+fn stands_alone(img: &Rgb, x: f64, y: f64, r: f64) -> bool {
+    let luma = |p: [f32; 3]| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
+    let around: Vec<f32> = rings(img, x, y, [r, r * 1.4, r * 1.8]).into_iter().flatten().map(luma).collect();
+    let dot: Vec<f32> = rings(img, x, y, [0.7, 1.0, 1.4]).into_iter().flatten().map(luma).collect();
+    let usual = mean(&around);
+    let rough = mean(&around.iter().map(|v| (v - usual).powi(2)).collect::<Vec<_>>()).sqrt();
+    rough < LONE * (mean(&dot) - usual)
 }
 
 /// Whether the circle of radius `r` around (`x`, `y`) lies in the water (parts off the photo do).
@@ -281,5 +309,20 @@ mod tests {
         let heals = find(&img, &Plane::from_fn(2000, 1000, |_, _| 1.0), 50.0, true);
         let covers = |h: &&Heal| (h.x * 2000.0 - 1000.0).hypot(h.y * 1000.0 - 30.0) + 45.0 < h.size * 2000.0;
         assert!(heals.iter().any(|h| covers(&h)), "{heals:?}");
+    }
+
+    #[test]
+    fn on_a_diver_only_small_lone_dots_are_healed() {
+        // a dark suit with a speck, a lamp, and a row of short bars (lettering)
+        let img = Rgb::from_fn(2000, 1000, |x, y| {
+            let dot = |cx: f32, r: f32| 120.0 * (1.0 - ((x as f32 - cx).hypot(y as f32 - 500.0) / r).powi(2)).max(0.0);
+            let bar = (1500..1560).contains(&x) && x % 12 < 5 && (490..502).contains(&y);
+            let add = dot(400.0, 5.0) + dot(1000.0, 16.0) + if bar { 120.0 } else { 0.0 };
+            [20.0, 30.0, 45.0].map(|c| (c + add) as u8)
+        });
+        let suit = Plane::from_fn(2000, 1000, |_, _| 1.0);
+        assert!(find(&img, &suit, 50.0, false).len() > 2, "all of them look like specks at first");
+        let heals = find_on_diver(&img, &suit, 50.0);
+        assert!(heals.len() == 1 && (heals[0].x * 2000.0 - 400.0).abs() < 2.0, "{heals:?}");
     }
 }
