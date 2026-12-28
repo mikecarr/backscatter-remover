@@ -1,0 +1,23 @@
+[package]
+name = "lightcraft-backscatter"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Unofficial LightCraft add-on: heals the backscatter in the open underwater photo"
+
+[[bin]]
+name = "backscatter"
+path = "src/main.rs"
+
+[lib]
+name = "backscatter"
+
+[dependencies]
+base64 = "0.22"
+miniz_oxide = "0.8"
+png = "0.18"
+serde_json = "1"
+
+# The search goes over every pixel many times: unoptimized tests would take minutes.
+[profile.dev]
+opt-level = 2
