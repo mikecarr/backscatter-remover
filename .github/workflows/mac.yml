@@ -1,0 +1,56 @@
+# The LightCraft add-on, only when its own files change or when started by hand: GitHub is often short of Macs, and a job
+# that finds none is cancelled after 15 minutes.
+name: LightCraft add-on (Mac)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'mac/**'
+      - '*.toml'
+      - Cargo.lock
+      - .github/workflows/mac.yml
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'mac/**'
+      - '*.toml'
+      - Cargo.lock
+      - .github/workflows/mac.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The tests that need LightCraft itself skip here: it isn't installed on the runner.
+  addon:
+    name: Build and test
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: mac/make-app.sh
+      # (zipped here: the upload would drop the app's permissions)
+      - run: ditto -c -k --keepParent Backscatter.app Backscatter-Mac.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Backscatter-LightCraft-Mac
+          path: Backscatter-Mac.zip
+          if-no-files-found: error

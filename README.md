@@ -15,8 +15,9 @@ Not sure? Start with the PhotoCraft plug-in.
 
 ## Get the files
 
-- **Download:** open the newest green run under [Actions](../../actions/workflows/build.yml) and scroll down to
-  **Artifacts**. You need to be signed in to GitHub, and downloads expire after a while. Unzip what you get.
+- **Download:** open the newest green run of the [PhotoCraft plug-in](../../actions/workflows/build.yml) or the
+  [LightCraft add-on](../../actions/workflows/mac.yml) and scroll down to **Artifacts**. You need to be signed in to
+  GitHub, and downloads expire after 90 days. Unzip what you get.
 - **Or build them:** see [Build](#build).
 
 ## Set up the PhotoCraft plug-in
@@ -112,7 +113,8 @@ Needs [Rust](https://rustup.rs).
 
 `cargo test` tests the add-on, and the same in `photocraft` tests the plug-in. The add-on's tests run the real
 `lightcraft-cli` in throwaway sessions, so they never touch your library; without LightCraft they are skipped. Set
-`LIGHTCRAFT_CLI` if LightCraft isn't in the Applications folder. GitHub tests and builds both on every push to `main`.
+`LIGHTCRAFT_CLI` if LightCraft isn't in the Applications folder. GitHub tests and builds the plug-in on
+every push to `main`, and the add-on when its files change.
 
 The add-on's speck search was first written as a change to LightCraft, and the way heals pick their source comes from
 LightCraft itself, both under LightCraft's licence. Not affiliated with the LightCraft or PhotoCraft projects.
