@@ -34,7 +34,7 @@ optional.
 **Filter > Plug-ins > Install Plug-in…** also works, but PhotoCraft 0.24.6 forgets a plug-in added that way when you quit.
 Newer versions keep it.
 
-PhotoCraft can't be used while the plug-in runs, about half a minute for a 12-megapixel photo. Let it finish.
+PhotoCraft can't be used while the plug-in runs, about 15 seconds for a 12-megapixel photo. Let it finish.
 
 The settings and limits are in [photocraft/README.md](photocraft/README.md).
 

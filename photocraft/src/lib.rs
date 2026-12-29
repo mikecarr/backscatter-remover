@@ -9,7 +9,7 @@ use serde_json::Value;
 const MANIFEST: &str = r#"{
   "id": "local.backscatter",
   "name": "Remove Backscatter…",
-  "version": "0.1.1",
+  "version": "0.2.1",
   "kind": "filter",
   "description": "Takes the light of backscatter off an underwater photo and keeps what is below it.",
   "params": {
@@ -17,7 +17,7 @@ const MANIFEST: &str = r#"{
     "largest_speck": {"type": "number", "min": 4, "max": 48, "default": 48, "unit": "px"},
     "protect_details": {"type": "number", "min": 0, "max": 100, "default": 50}
   },
-  "overlap": 64,
+  "overlap": 128,
   "area": "content"
 }"#;
 
@@ -48,6 +48,7 @@ pub fn filter(buf: &mut [f32], width: usize, height: usize, channels: usize, for
         x: at("x", 0),
         y: at("y", 0),
         canvas: (at("canvasWidth", width as i64), at("canvasHeight", height as i64)),
+        margin: usize::try_from(at("overlap", 0)).unwrap_or(0),
     };
     clean(buf, &band, &settings);
     Ok(())

@@ -1,6 +1,8 @@
 //! Takes the light of backscatter off a photo: at every brightness level, bright islands below a size are flattened to
 //! the level where they join something larger. Gear, lettering and edges are larger or hang together, so they stay. Only the
-//! light above that level is taken, so the grain stays too, and nothing gets brighter.
+//! light above that level is taken, so the grain stays too. Nothing gets brighter but the dark rim of a speck.
+
+use std::ops::Range;
 
 /// Where a band's pixels are, and how they are laid out (interleaved, colours first).
 pub struct Band {
@@ -12,6 +14,8 @@ pub struct Band {
     pub x: i64,
     pub y: i64,
     pub canvas: (i64, i64),
+    /// How many pixels on every side are only there to be looked at: they need not be cleaned.
+    pub margin: usize,
 }
 
 pub struct Settings {
@@ -29,13 +33,27 @@ const FINE: u32 = 150;
 const LEAST: (f32, f32) = (2.0 / 255.0, 0.6 / 255.0);
 /// The step in brightness from which an edge is kept clear of, at normal protection: fine and soft specks.
 const EDGE: (f32, f32) = (30.0 / 255.0, 12.0 / 255.0);
-/// The least light of a larger speck at normal strength, and how far from others it has to be (in cells of 2 pixels).
+/// The least light of a larger speck at normal strength, and how far from others it has to be (in cells of 4 pixels).
 const LARGE: f32 = 6.0 / 255.0;
-const ALONE: usize = 8;
+const ALONE: usize = 4;
+/// The light below which a larger speck may be ragged.
+const DIM: f32 = 0.15;
+/// How much larger in area a speck far out of focus may be, and how bright: at twice this it is left alone.
+const SOFTER: f32 = 1.75;
+const PALE: f32 = 0.03;
+/// The same for the widest ones, which go only in open water.
+const WIDEST: f32 = 7.0;
+/// How far from an edge open water starts (in cells of 8 pixels).
+const OPEN: usize = 9;
+/// How much around it is needed to clean a pixel of fine specks.
+const NEAR: usize = 64;
 /// How far grain may stand out where a speck was.
-const GRAIN: f32 = 0.02;
+const GRAIN: f32 = 0.012;
+/// The same at a smaller size, where most of it is averaged away.
+const SMALL_GRAIN: f32 = 0.005;
 const LEVELS: usize = 8192;
 
+#[derive(Clone)]
 struct Plane {
     w: usize,
     h: usize,
@@ -71,49 +89,154 @@ pub fn clean(buf: &mut [f32], band: &Band, settings: &Settings) {
     let (faint, near) = (scale(settings.strength), scale(settings.protect));
     let area = settings.largest.clamp(4.0, 48.0).powi(2) * std::f32::consts::FRAC_PI_4;
 
-    let mut planes: Vec<Plane> = (0..band.colours)
-        .map(|c| {
-            let row = |y: usize| buf[(y0 + y) * stride..].iter().skip(x0 * n + c).step_by(n).take(w);
-            let data = (0..h).flat_map(row).map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }).collect();
-            Plane { w, h, data }
-        })
-        .collect();
+    // Specks are found at half the size, on the canvas's own grid so that bands agree: the host interprets a plug-in step by
+    // step, so work on every pixel is what takes the time. Only where there is a speck are the full-size pixels changed.
+    let grid = Grid { by: 2, x: x.rem_euclid(2) as usize, y: y.rem_euclid(2) as usize };
+    let part = Part { x0, y0, w, h, stride, n };
+    let before = halves(buf, &part, band.colours, &grid);
+    let mut half = before.clone();
 
-    // what is judged by its neighbourhood is judged at a smaller size, on the canvas's own grid so that bands agree
-    let grid = |by: usize| Grid { by, x: x.rem_euclid(by as i64) as usize, y: y.rem_euclid(by as i64) as usize };
-    let (light, below) = islands(&planes, FINE.min(area as u32), &cut);
-    let edge = edges(&shrink(&below, &grid(2)), 3);
-    let fine = gate(&shrink_highest(&strobe(&light), &grid(2)), 1, LEAST.0 * faint, &edge, EDGE.0 * near);
-    take(&mut planes, &light, &fine, &grid(2));
+    // fine specks need no more than `NEAR` pixels around what is kept; the rest of the margin is for the widest ones
+    let trim = |from: usize, len: usize, whole: usize, offset: usize| {
+        let spare = band.margin.saturating_sub(NEAR);
+        let first = (spare.saturating_sub(from) + offset) / 2;
+        let last = (whole.saturating_sub(spare).saturating_sub(from).min(len) + offset).div_ceil(2);
+        first.min(last)..last
+    };
+    let (across, down) = (trim(x0, w, band.width, grid.x), trim(y0, h, band.height, grid.y));
+    let mut inner: Vec<Plane> = half.iter().map(|p| crop(p, &across, &down)).collect();
+    let (wide, high) = half.first().map_or((0, 0), |p| (p.w, p.h));
+    let inner_cut = [cut[0] || across.start > 0, cut[1] || across.end < wide, cut[2] || down.start > 0, cut[3] || down.end < high];
+    let smooth: Vec<Plane> = inner.iter().map(soften).collect();
+    let (light, below) = islands(&smooth, &inner, (FINE.min(area as u32) / 4).max(1), &inner_cut);
+    let gated = gate(&strobe(&light), 1, LEAST.0 * faint, &edges(&below, 3), EDGE.0 * near);
+    take(&mut inner, &light, &gated);
+    let mut fine = Plane { w: wide, h: high, data: vec![0.0; wide * high] };
+    put(&mut fine, &gated, &across, &down);
+    half.iter_mut().zip(&inner).for_each(|(p, inner)| put(p, inner, &across, &down));
 
-    // larger specks: a sharp one is an edge itself, so only the edges of what is larger still count, and it has to be round
-    // and on its own, as lettering and buckles are small and bright too
-    let halves: Vec<Plane> = planes.iter().map(|p| shrink(p, &grid(2))).collect();
-    let (mut light, below) = islands(&halves, (area / 4.0) as u32, &cut);
-    let lone = lone_dots(&strobe(&light), LARGE * faint, &edges(&below, 8), EDGE.0 * near);
-    let lone = soften(&highest(&lone, 3));
-    for light in &mut light {
-        light.data.iter_mut().zip(&lone.data).for_each(|(d, g)| *d *= g);
+    // larger specks, at a quarter of the size: a sharp one is an edge itself, so only the edges of what is larger still count,
+    // and it has to be round and on its own, as lettering and buckles are small and bright too
+    let grid4 = Grid { by: 2, x: x.rem_euclid(4) as usize / 2, y: y.rem_euclid(4) as usize / 2 };
+    let large = (area / 16.0) as u32;
+    let sizes: Vec<Plane> = half.iter().map(|p| shrink(p, &grid4)).collect();
+    let mut quarter = sizes.clone();
+    let (light, below) = islands(&quarter, &quarter, large, &cut);
+    let lone = lone_dots(&strobe(&light), LARGE * faint, &edges(&below, ALONE), EDGE.0 * near);
+    let lone = soften(&highest(&lone, 2));
+    take(&mut quarter, &light, &lone);
+
+    // soft specks, then those too far out of focus to be small: only pale ones, as anything brighter of that size is gear
+    take_soft(&mut quarter, large, LEAST.1 * faint, EDGE.1 * near, f32::MAX, &cut);
+    let grid8 = Grid { by: 2, x: x.rem_euclid(8) as usize / 4, y: y.rem_euclid(8) as usize / 4 };
+    let whole: Vec<Plane> = quarter.iter().map(|p| shrink(p, &grid8)).collect();
+    let mut eighth = whole.clone();
+    take_soft(&mut eighth, (area * SOFTER / 64.0) as u32, LEAST.1 * faint, EDGE.1 * near, PALE, &cut);
+    take_widest(&mut eighth, (area * WIDEST / 64.0) as u32, LEAST.1 * faint, EDGE.1 * near, &cut);
+    lower(&mut quarter, whole, &eighth, &grid8);
+    lower(&mut half, sizes, &quarter, &grid4);
+
+    let mut sharp = enlarge(&lone, &grid4, fine.w, fine.h);
+    sharp.data.iter_mut().zip(&fine.data).for_each(|(a, b)| *a = a.max(*b));
+    let keep = |from: usize, len: usize, whole: usize| {
+        let last = whole.saturating_sub(band.margin).clamp(from, from + len) - from;
+        (band.margin.clamp(from, from + len) - from).min(last)..last
+    };
+    change(buf, &part, &before, &half, &sharp, &grid, (keep(x0, w, band.width), keep(y0, h, band.height)));
+}
+
+/// Where the part of a band that is on the canvas lies in its buffer.
+struct Part {
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    stride: usize,
+    n: usize,
+}
+
+/// Each colour at half the size.
+fn halves(buf: &[f32], part: &Part, colours: usize, grid: &Grid) -> Vec<Plane> {
+    let (w, h) = ((part.w + grid.x).div_ceil(2), (part.h + grid.y).div_ceil(2));
+    let mut planes = vec![Plane { w, h, data: Vec::with_capacity(w * h) }; colours];
+    let row = |y: usize| {
+        let from = (part.y0 + y) * part.stride + part.x0 * part.n;
+        &buf[from..from + part.w * part.n]
+    };
+    let one = |v: f32| {
+        if v > 0.0 {
+            if v < 1.0 {
+                v
+            } else {
+                1.0
+            }
+        } else {
+            0.0
+        }
+    };
+    for y in 0..h {
+        // (a cell cut by the side of the band has the one row or column it does have twice)
+        let (a, b) = (row((2 * y).saturating_sub(grid.y)), row((2 * y + 1 - grid.y).min(part.h - 1)));
+        for (c, plane) in planes.iter_mut().enumerate() {
+            let two = |x: usize| one(a[x * part.n + c]) + one(b[x * part.n + c]);
+            if grid.x == 1 {
+                plane.data.push(two(0) * 0.5);
+            }
+            let pairs = a[grid.x * part.n..].chunks_exact(2 * part.n).zip(b[grid.x * part.n..].chunks_exact(2 * part.n));
+            plane.data.extend(pairs.map(|(a, b)| (one(a[c]) + one(a[c + part.n]) + one(b[c]) + one(b[c + part.n])) * 0.25));
+            if (part.w - grid.x) % 2 == 1 {
+                plane.data.push(two(part.w - 1) * 0.5);
+            }
+        }
     }
-    take_small(&mut planes, &light, &grid(2));
+    planes
+}
 
-    // soft specks: smooth enough to be found at a quarter of the size
-    let quarter: Vec<Plane> = planes.iter().map(|p| shrink(p, &grid(4))).collect();
-    let (mut light, _) = islands(&quarter, (area / 16.0) as u32, &cut);
-    let near_edge = edges(&shrink(&mean(&planes.iter().map(soften).collect::<Vec<_>>()), &grid(4)), 2);
-    let soft = gate(&strobe(&light), 2, LEAST.1 * faint, &near_edge, EDGE.1 * near);
-    for light in &mut light {
-        light.data.iter_mut().zip(&soft.data).for_each(|(d, g)| *d *= g);
-    }
-    take_small(&mut planes, &light, &grid(4));
-
-    for (c, plane) in planes.iter().enumerate() {
-        for y in 0..h {
-            let row = buf[(y0 + y) * stride..].iter_mut().skip(x0 * n + c).step_by(n);
-            for (v, cleaned) in row.zip(&plane.data[y * w..(y + 1) * w]) {
-                let taken = v.clamp(0.0, 1.0) - cleaned.max(0.0);
-                if taken > 0.0 {
-                    *v -= taken;
+/// Changes the full-size pixels where the half-size ones went from `before` to `after`. Where a `sharp` speck was, they are
+/// kept within the grain of what is around it: a fringe of colour or a dark rim goes with its speck.
+fn change(buf: &mut [f32], part: &Part, before: &[Plane], after: &[Plane], sharp: &Plane, grid: &Grid, keep: (Range<usize>, Range<usize>)) {
+    let w = sharp.w;
+    let mut changed = vec![false; w];
+    let (mut taken, mut left, mut gate) = (vec![0.0f32; w], vec![0.0f32; w], vec![0.0f32; w]);
+    // the two cells a pixel lies between, the nearer one first
+    let pair = |at: usize, len: usize| (at / 2, if at & 1 == 0 { (at / 2).saturating_sub(1) } else { (at / 2 + 1).min(len - 1) });
+    let mix = |near: f32, far: f32| near * 0.75 + far * 0.25;
+    for y in keep.1 {
+        let (a, b) = pair(y + grid.y, sharp.h);
+        let (a, b) = (a * w..(a + 1) * w, b * w..(b + 1) * w);
+        let blend = |out: &mut [f32], p: &Plane| {
+            for ((o, near), far) in out.iter_mut().zip(&p.data[a.clone()]).zip(&p.data[b.clone()]) {
+                *o = mix(*near, *far);
+            }
+        };
+        blend(&mut gate, sharp);
+        for (c, (before, after)) in before.iter().zip(after).enumerate() {
+            blend(&mut taken, before);
+            blend(&mut left, after);
+            let mut any = false;
+            for ((t, l), changed) in taken.iter_mut().zip(&left).zip(&mut changed) {
+                *t -= l;
+                // (a tenth of what can be seen)
+                *changed = t.abs() > 0.0004;
+                any |= *changed;
+            }
+            if !any {
+                continue;
+            }
+            let from = (part.y0 + y) * part.stride + part.x0 * part.n;
+            let row = &mut buf[from..from + part.w * part.n];
+            for cell in (keep.0.start + grid.x) / 2..(keep.0.end + grid.x).div_ceil(2) {
+                if !changed[cell] && !changed[cell.saturating_sub(1)] && !changed[(cell + 1).min(w - 1)] {
+                    continue;
+                }
+                for x in (2 * cell).saturating_sub(grid.x)..(2 * cell + 2 - grid.x).min(part.w) {
+                    let (near, far) = pair(x + grid.x, w);
+                    let v = &mut row[x * part.n + c];
+                    let was = v.clamp(0.0, 1.0);
+                    let mut now = was - mix(taken[near], taken[far]);
+                    let around = mix(left[near], left[far]);
+                    now += (now.clamp(around - GRAIN, around + GRAIN) - now) * mix(gate[near], gate[far]);
+                    *v += now.max(0.0) - was;
                 }
             }
         }
@@ -129,26 +252,26 @@ struct Grid {
 
 /// The light of bright islands smaller than `area`, and the brightness below it. The islands are found once, in the mean of
 /// the colours; each colour is then lowered to what it is where the island joins something larger.
-fn islands(planes: &[Plane], area: u32, cut: &Cut) -> (Vec<Plane>, Plane) {
-    let smooth: Vec<Plane> = planes.iter().map(soften).collect();
-    let mut below = mean(&smooth);
+fn islands(smooth: &[Plane], planes: &[Plane], area: u32, cut: &Cut) -> (Vec<Plane>, Plane) {
+    let mut below = mean(smooth);
     let base = flatten(&below, area, cut);
     let light = smooth
-        .into_iter()
+        .iter()
         .zip(planes)
         .map(|(p, sharp)| {
             let one = |((v, at), sharp): ((&f32, &u32), &f32)| {
                 let under = p.data[*at as usize];
-                let light = (v - under).max(0.0);
+                // (less than none where a fringe of colour is darker than what is around the speck)
+                let light = v - under;
                 // smoothing lowers a speck's core: take that too, down to the grain
-                if light > GRAIN {
-                    light.max(sharp - under - GRAIN)
+                if light > SMALL_GRAIN {
+                    light.max(sharp - under - SMALL_GRAIN)
                 } else {
                     light
                 }
             };
             let data = p.data.iter().zip(&base).zip(&sharp.data).map(one).collect();
-            Plane { data, ..p }
+            Plane { w: p.w, h: p.h, data }
         })
         .collect();
     let level: Vec<f32> = base.iter().map(|at| below.data[*at as usize]).collect();
@@ -156,18 +279,59 @@ fn islands(planes: &[Plane], area: u32, cut: &Cut) -> (Vec<Plane>, Plane) {
     (light, below)
 }
 
-/// Takes `light` off the planes, as much of it as `gate` says for each cell of `grid`.
-fn take(planes: &mut [Plane], light: &[Plane], gate: &Plane, grid: &Grid) {
+/// Takes as much of `light` off the planes as `gate` says.
+fn take(planes: &mut [Plane], light: &[Plane], gate: &Plane) {
     for (p, light) in planes.iter_mut().zip(light) {
-        let w = p.w.max(1);
-        for (y, (row, light)) in p.data.chunks_mut(w).zip(light.data.chunks(w)).enumerate() {
-            let cells = &gate.data[(y + grid.y) / grid.by * gate.w..];
-            for (x, (v, d)) in row.iter_mut().zip(light).enumerate() {
-                if *d > 0.0 {
-                    *v = (*v - d * cells[(x + grid.x) / grid.by]).max(0.0);
-                }
-            }
+        for ((v, d), g) in p.data.iter_mut().zip(&light.data).zip(&gate.data) {
+            *v = (*v - d * g).max(0.0);
         }
+    }
+}
+
+/// Takes soft specks smaller than `area` off the planes, except those brighter than `most`.
+fn take_soft(planes: &mut [Plane], area: u32, least: f32, edge: f32, most: f32, cut: &Cut) {
+    let smooth: Vec<Plane> = planes.iter().map(soften).collect();
+    let (light, _) = islands(&smooth, planes, area, cut);
+    let white = strobe(&light);
+    let mut soft = gate(&white, 2, least, &edges(&mean(planes), 2), edge);
+    if most < f32::MAX {
+        for (g, peak) in soft.data.iter_mut().zip(&highest(&white, ALONE).data) {
+            *g *= (2.0 - peak / most).clamp(0.0, 1.0);
+        }
+    }
+    take(planes, &light, &soft);
+}
+
+/// Takes wide pale specks off the planes where there is open water: no edge anywhere near.
+fn take_widest(planes: &mut [Plane], area: u32, least: f32, edge: f32, cut: &Cut) {
+    let smooth: Vec<Plane> = planes.iter().map(|p| soften(&soften(p))).collect();
+    let (light, below) = islands(&smooth, &smooth, area, cut);
+    let white = strobe(&light);
+    let mut open = gate(&white, 2, least, &edges(&below, OPEN), edge);
+    for (g, peak) in open.data.iter_mut().zip(&highest(&white, OPEN).data) {
+        *g *= (2.0 - peak / PALE).clamp(0.0, 1.0);
+    }
+    take(planes, &light, &open);
+}
+
+fn crop(p: &Plane, across: &Range<usize>, down: &Range<usize>) -> Plane {
+    let data = down.clone().flat_map(|y| &p.data[y * p.w + across.start..y * p.w + across.end]).copied().collect();
+    Plane { w: across.len(), h: down.len(), data }
+}
+
+/// Puts back what [`crop`] took out.
+fn put(p: &mut Plane, part: &Plane, across: &Range<usize>, down: &Range<usize>) {
+    for (y, row) in down.clone().zip(part.data.chunks(part.w.max(1))) {
+        p.data[y * p.w + across.start..y * p.w + across.end].copy_from_slice(row);
+    }
+}
+
+/// Lowers the planes by what was taken at half their size: `before` less `after`.
+fn lower(planes: &mut [Plane], before: Vec<Plane>, after: &[Plane], grid: &Grid) {
+    for ((p, mut light), after) in planes.iter_mut().zip(before).zip(after) {
+        light.data.iter_mut().zip(&after.data).for_each(|(d, after)| *d -= after);
+        let light = enlarge(&light, grid, p.w, p.h);
+        p.data.iter_mut().zip(&light.data).for_each(|(v, d)| *v = (*v - d).max(0.0));
     }
 }
 
@@ -204,31 +368,25 @@ fn lone_dots(light: &Plane, least: f32, edge: &Plane, gear: f32) -> Plane {
                 }
             }
         }
-        // (a cell or two is grain)
-        if dot.cells.len() > 3 {
+        // (a single cell is grain)
+        if dot.cells.len() > 1 {
             dots.push(dot);
         }
     }
     let mut out = Plane { w, h, data: vec![0.0; w * h] };
     for (k, d) in dots.iter().enumerate() {
         let (across, down) = (d.x.1 - d.x.0 + 1, d.y.1 - d.y.0 + 1);
-        let round = across.max(down) * 5 <= across.min(down) * 11 && d.cells.len() * 9 >= across * down * 5;
+        // (a dim one may be more ragged: badges and buckles are bright)
+        let fill = if d.peak < DIM { 3 } else { 5 };
+        let round = across.max(down) * 5 <= across.min(down) * 11 && d.cells.len() * 9 >= across * down * fill;
         let gap = |a: (usize, usize), b: (usize, usize)| a.0.max(b.0).saturating_sub(a.1.min(b.1));
-        let company = |o: &Dot| o.peak * 3.0 >= d.peak && o.cells.len() * 4 >= d.cells.len() && gap(o.x, d.x).max(gap(o.y, d.y)) <= ALONE;
+        let company = |o: &Dot| o.peak * 3.0 >= d.peak && o.cells.len() * 4 >= d.cells.len() && gap(o.x, d.x).max(gap(o.y, d.y)) < ALONE;
         let clear = d.cells.iter().all(|i| edge.data[*i] < gear);
         if round && clear && !dots.iter().enumerate().any(|(j, o)| j != k && company(o)) {
             d.cells.iter().for_each(|i| out.data[*i] = 1.0);
         }
     }
     out
-}
-
-/// Takes light found at a smaller size off the planes.
-fn take_small(planes: &mut [Plane], light: &[Plane], grid: &Grid) {
-    for (p, light) in planes.iter_mut().zip(light) {
-        let full = enlarge(light, grid, p.w, p.h);
-        p.data.iter_mut().zip(&full.data).for_each(|(v, d)| *v = (*v - d).max(0.0));
-    }
 }
 
 /// How much of the light found is taken, 0 to 1: none where its peak nearby is faint or a sharp edge is close.
@@ -325,11 +483,6 @@ fn shrink(p: &Plane, grid: &Grid) -> Plane {
     small
 }
 
-/// The highest value of each cell.
-fn shrink_highest(p: &Plane, grid: &Grid) -> Plane {
-    cells(p, grid, 0.0, f32::max).0
-}
-
 /// `small` at the size of the band, blended between the middles of its cells.
 fn enlarge(small: &Plane, grid: &Grid, w: usize, h: usize) -> Plane {
     let between = |at: usize, offset: usize, len: usize| {
@@ -386,40 +539,59 @@ fn flatten(p: &Plane, area: u32, cut: &Cut) -> Vec<u32> {
         order[*at as usize] = i as u32;
         *at += 1;
     }
+    // with a border of one, so that every pixel has eight neighbours
     const NONE: u32 = u32::MAX;
-    let mut parent = vec![NONE; level.len()];
-    let mut size = vec![0u32; level.len()];
-    for &at in &order {
-        let i = at as usize;
-        let (x, y) = (i % w, i / w);
-        let leaves = cut[0] && x == 0 || cut[1] && x + 1 == w || cut[2] && y == 0 || cut[3] && y + 1 == h;
-        parent[i] = at;
-        size[i] = if leaves { area.max(1) } else { 1 };
-        for ny in y.saturating_sub(1)..(y + 2).min(h) {
-            for nx in x.saturating_sub(1)..(x + 2).min(w) {
-                let near = ny * w + nx;
-                if near == i || parent[near] == NONE {
-                    continue;
-                }
-                let top = root(&mut parent, near as u32) as usize;
-                if top == i {
-                    continue;
-                }
-                if level[top] == level[i] || size[top] < area {
-                    size[i] = size[i].saturating_add(size[top]);
-                    parent[top] = at;
-                } else {
-                    size[i] = size[i].max(area);
-                }
+    let across = w + 2;
+    let mut parent = vec![NONE; across * (h + 2)];
+    let mut size = vec![1u32; parent.len()];
+    let mut grey = vec![0u16; parent.len()];
+    for (row, from) in grey[across..].chunks_mut(across).zip(level.chunks(w.max(1))) {
+        row[1..=w].copy_from_slice(from);
+    }
+    let mut side = |on: bool, first: usize, step: usize, n: usize| {
+        if on {
+            (0..n).for_each(|i| size[first + i * step] = area.max(1));
+        }
+    };
+    side(cut[0], across + 1, across, h);
+    side(cut[1], across + w, across, h);
+    side(cut[2], across + 1, 1, w);
+    side(cut[3], h * across + 1, 1, w);
+    for at in &mut order {
+        let i = *at as usize + across + 1 + 2 * (*at as usize / w);
+        *at = i as u32;
+        parent[i] = *at;
+        let mut own = size[i];
+        for near in [i - across - 1, i - across, i - across + 1, i - 1, i + 1, i + across - 1, i + across, i + across + 1] {
+            let up = parent[near];
+            if up == NONE || up == *at {
+                continue;
+            }
+            let top = root(&mut parent, up) as usize;
+            if top == i {
+                continue;
+            }
+            if grey[top] == grey[i] || size[top] < area {
+                own = own.saturating_add(size[top]);
+                parent[top] = *at;
+            } else {
+                own = own.max(area);
             }
         }
+        size[i] = own;
     }
     for &at in order.iter().rev() {
         // (darkest first: a parent already points at its own end)
         let up = parent[at as usize];
         parent[at as usize] = parent[up as usize];
     }
-    parent
+    let mut out = Vec::with_capacity(w * h);
+    for (y, row) in parent[across..].chunks(across).take(h).enumerate() {
+        // (back to the numbers without the border)
+        out.extend(row[1..=w].iter().map(|at| at - across as u32 - 1 - 2 * (at / across as u32 - 1)));
+        debug_assert!(out.len() == (y + 1) * w);
+    }
+    out
 }
 
 fn root(parent: &mut [u32], of: u32) -> u32 {
@@ -439,7 +611,7 @@ mod tests {
     const NORMAL: Settings = Settings { strength: 50.0, largest: 48.0, protect: 50.0 };
 
     fn band(width: usize, height: usize) -> Band {
-        Band { width, height, channels: 3, colours: 3, x: 0, y: 0, canvas: (width as i64, height as i64) }
+        Band { width, height, channels: 3, colours: 3, x: 0, y: 0, canvas: (width as i64, height as i64), margin: 0 }
     }
 
     /// A dark, slightly grainy suit with `add` on top.
@@ -453,7 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn small_and_soft_specks_go_the_grain_stays_and_nothing_gets_brighter() {
+    fn small_and_soft_specks_go_the_grain_stays_and_nothing_gets_much_brighter() {
         let before = photo(300, 200, |x, y| dot(x - 60.0, y - 100.0, 4.0, 0.3) + dot(x - 200.0, y - 100.0, 18.0, 0.05));
         let clean_one = photo(300, 200, |_, _| 0.0);
         let mut after = before.clone();
@@ -461,7 +633,7 @@ mod tests {
         let at = |p: &[f32], x: usize, y: usize| p[(y * 300 + x) * 3];
         assert!((at(&after, 60, 100) - at(&clean_one, 60, 100)).abs() < 0.03, "{}", at(&after, 60, 100));
         assert!((at(&after, 200, 100) - at(&clean_one, 200, 100)).abs() < 0.015, "{}", at(&after, 200, 100));
-        assert!(after.iter().zip(&before).all(|(a, b)| a <= b));
+        assert!(after.iter().zip(&before).all(|(a, b)| *a <= b + GRAIN));
         let rough = |p: &[f32]| (0..80).map(|x| (at(p, x + 100, 20) - at(p, x + 101, 20)).abs()).sum::<f32>();
         assert!(rough(&after) > 0.85 * rough(&before), "grain {} of {}", rough(&after), rough(&before));
     }
@@ -474,7 +646,7 @@ mod tests {
         clean(&mut after, &band(300, 200), &NORMAL);
         let light = |x: usize| after[(100 * 300 + x) * 3] - 0.12;
         assert!(light(80) < 0.04, "in open water: {}", light(80));
-        assert!(light(215) > 0.25, "beside gear: {}", light(215));
+        assert!(light(215) > 0.25, "on gear: {}", light(215));
     }
 
     #[test]
@@ -512,6 +684,49 @@ mod tests {
         clean(&mut after, &band(300, 200), &Settings { strength: 100.0, ..NORMAL });
         let worst = after.iter().zip(&before).map(|(a, b)| b - a).fold(0.0, f32::max);
         assert!(worst < 0.03, "{worst}");
+    }
+
+    #[test]
+    fn a_soft_pale_blob_goes_but_a_bright_piece_of_gear_as_large_stays() {
+        let shape = |x: f32, y: f32| {
+            let gear = if (x - 90.0).abs() < 28.0 && (y - 100.0).abs() < 28.0 { 0.45 - 0.001 * (x - 90.0).hypot(y - 100.0) } else { 0.0 };
+            gear + dot(x - 220.0, y - 100.0, 28.0, 0.03)
+        };
+        let before = photo(300, 200, shape);
+        let mut after = before.clone();
+        clean(&mut after, &band(300, 200), &NORMAL);
+        let taken = |x: usize| before[(100 * 300 + x) * 3] - after[(100 * 300 + x) * 3];
+        assert!(taken(90) < 0.06, "gear lost {}", taken(90));
+        assert!(taken(220) > 0.02, "the blob lost only {}", taken(220));
+    }
+
+    #[test]
+    fn a_ragged_shape_goes_when_it_is_dim_but_stays_when_it_is_bright_as_a_badge() {
+        let ragged = |x: f32, y: f32| x.abs().max(y.abs()) < 14.0 && x.abs().min(y.abs()) < 4.0;
+        let left = |bright: f32| {
+            let mut p = photo(300, 200, |x, y| if ragged(x - 150.0, y - 100.0) { bright } else { 0.0 });
+            clean(&mut p, &band(300, 200), &NORMAL);
+            p[(100 * 300 + 150) * 3] - 0.12
+        };
+        assert!(left(0.12) < 0.04, "dim: {}", left(0.12));
+        assert!(left(0.5) > 0.3, "bright: {}", left(0.5));
+    }
+
+    #[test]
+    fn a_wide_pale_blob_goes_in_open_water_but_not_a_sheen_on_gear() {
+        let gear = |x: f32| if (335.0..455.0).contains(&x) { 0.4 } else { 0.0 };
+        let add = |x: f32, y: f32| gear(x) + dot(x - 130.0, y - 150.0, 50.0, 0.025) + dot(x - 395.0, y - 150.0, 50.0, 0.025);
+        let before = photo(500, 300, add);
+        let mut after = before.clone();
+        clean(&mut after, &band(500, 300), &NORMAL);
+        // the mean of 100 pixels in the middle
+        let taken = |x: usize| {
+            let sum = |p: &[f32]| (0..100).map(|i| p[((145 + i / 10) * 500 + x + i % 10) * 3]).sum::<f32>() / 100.0;
+            sum(&before) - sum(&after)
+        };
+        assert!(taken(125) > 0.02, "open water: {}", taken(125));
+        // (the pass before takes the top of it)
+        assert!(taken(390) < 0.013, "on gear: {}", taken(390));
     }
 
     #[test]
@@ -560,10 +775,16 @@ mod tests {
         let mut whole = photo(400, 400, add);
         let source = whole.clone();
         clean(&mut whole, &band(400, 400), &NORMAL);
-        // rows 201..400 with 64 above them, starting on an odd row
-        let mut part = source[137 * 400 * 3..].to_vec();
-        clean(&mut part, &Band { y: 137, canvas: (400, 400), ..band(400, 263) }, &NORMAL);
-        let worst = part[64 * 400 * 3..].iter().zip(&whole[201 * 400 * 3..]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        // rows 201..400 with 128 above them, starting on an odd row
+        let mut part = source[73 * 400 * 3..].to_vec();
+        clean(&mut part, &Band { y: 73, canvas: (400, 400), ..band(400, 327) }, &NORMAL);
+        let with_margin = part.clone();
+        part = source[73 * 400 * 3..].to_vec();
+        clean(&mut part, &Band { y: 73, canvas: (400, 400), margin: 128, ..band(400, 327) }, &NORMAL);
+        let inside = |i: &usize| (128..272).contains(&(i / 3 % 400)) && (128..199).contains(&(i / 1200));
+        assert!((0..part.len()).filter(inside).all(|i| (part[i] - with_margin[i]).abs() < 0.002), "the margin changes what is kept");
+        part = with_margin;
+        let worst = part[128 * 400 * 3..].iter().zip(&whole[201 * 400 * 3..]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
         assert!(worst < 0.004, "{worst}");
     }
 
