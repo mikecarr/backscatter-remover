@@ -5,7 +5,7 @@ the details below it. It changes pixels, so use it on a copy: LightCraft's **Edi
 
 1. Get `Backscatter.wasm`: [download it](../README.md#get-the-files), or build it with `photocraft/build.sh`.
    Building needs Rust from [rustup](https://rustup.rs) with `rustup target add wasm32-unknown-unknown`.
-2. In PhotoCraft, choose **Filter > Plug-ins > Install Plug-in…** and pick that file.
+2. Add it to PhotoCraft: see [the setup steps](../README.md#set-up-the-photocraft-plug-in).
 3. In LightCraft, choose **Photo > Edit In > Edit in PhotoCraft** (Shift-Command-E).
 4. In PhotoCraft, choose **Filter > Plug-ins > Remove Backscatter…**, then save. LightCraft shows the result when you
    go back to it.

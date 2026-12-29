@@ -24,11 +24,17 @@ Not sure? Start with the PhotoCraft plug-in.
 You need [PhotoCraft](https://github.com/storytold/photocraft). [LightCraft](https://github.com/storytold/lightcraft) is
 optional.
 
-1. In PhotoCraft, choose **Filter > Plug-ins > Install Plug-in…** and pick `Backscatter.wasm`. If the plug-in is missing
-   after a restart, install it again.
-2. Open a copy of your photo. From LightCraft, **Photo > Edit In > Edit in PhotoCraft** (Shift-Command-E) makes one. If
+1. Put `Backscatter.wasm` in a folder where it can stay, such as `PhotoCraft Plug-ins` in your Documents.
+2. In PhotoCraft, open **Preferences > Plugins…**, turn on **Use Additional Plug-ins Folder** and set **Additional
+   Plug-ins Folder** to the full path of that folder. Then quit PhotoCraft and open it again.
+3. Open a copy of your photo. From LightCraft, **Photo > Edit In > Edit in PhotoCraft** (Shift-Command-E) makes one. If
    PhotoCraft asks about a colour profile, keep **Use the embedded profile**.
-3. Choose **Filter > Plug-ins > Remove Backscatter…**, start with the settings as they are, and save.
+4. Choose **Filter > Plug-ins > Remove Backscatter…**, start with the settings as they are, and save.
+
+**Filter > Plug-ins > Install Plug-in…** also works, but PhotoCraft 0.24.6 forgets a plug-in added that way when you quit.
+Newer versions keep it.
+
+PhotoCraft can't be used while the plug-in runs, about half a minute for a 12-megapixel photo. Let it finish.
 
 The settings and limits are in [photocraft/README.md](photocraft/README.md).
 
